@@ -6,7 +6,10 @@ Feeds father.html. Runs after AMFI publishes the day's NAVs.
   1. Mutual fund NAVs  -> AMFI NAVAll.txt (+ full list for the page's fund search)
   2. Gold rate         -> IBJA 999 rate, INR per gram (excludes GST and making charges)
   3. Stock closes      -> live_prices (Railway worker), yfinance if missing/stale
-  4. Day's total value -> family_snapshots
+  4. Day's total value -> family_snapshots, one row per owner
+
+A family_prices row with source 'manual' is a hand-entered price for something
+no feed covers. It is used whatever its age.
 
 A snapshot is written only if every holding has a price, so a failed source
 can never show up as a fake drop in value.
@@ -16,6 +19,7 @@ Usage: python family_daily_update.py [--dry-run]
 
 import html
 import json
+import logging
 import os
 import re
 import sys
@@ -87,7 +91,7 @@ def fetch_mf_prices(codes, schemes):
                     rows.append((code, datetime.strptime(p['date'], '%d-%m-%Y').date(),
                                  float(p['nav']), 'mfapi'))
         except Exception as e:
-            print(f"  ⚠️  NAV history unavailable for {code}: {e}")
+            print(f"  ⚠️  NAV history unavailable for a fund: {type(e).__name__}")
     return rows
 
 
@@ -99,13 +103,14 @@ def fetch_gold_prices():
 
 def fetch_stock_closes(tickers):
     import yfinance as yf
+    logging.getLogger('yfinance').setLevel(logging.CRITICAL)    # it logs tickers; these logs are public
     rows = []
     for t in tickers:
         try:
             closes = yf.Ticker(t).history(period='10d', auto_adjust=False)['Close'].dropna()
             rows += [(t, ts.date(), float(c), 'yfinance') for ts, c in closes.items()]
         except Exception as e:
-            print(f"  ⚠️  yfinance failed for {t}: {e}")
+            print(f"  ⚠️  yfinance failed for a stock: {type(e).__name__}")
     return rows
 
 
@@ -184,6 +189,9 @@ def main():
     if codes:
         collect('Mutual funds', fetch_mf_prices, codes, schemes)
 
+    manual = {r['instrument']: float(r['price']) for r in
+              sb.table('family_prices').select('instrument, price').eq('source', 'manual')
+                .order('price_date').execute().data}
     live_prices = {}
     tickers = sorted({h['instrument'] for h in holdings if h['asset_type'] == 'STOCK'})
     if tickers:
@@ -192,7 +200,7 @@ def main():
             traded = datetime.fromisoformat(r['updated_at'].replace('Z', '+00:00')).astimezone(IST).date()
             if r['price'] and traded == as_of:
                 live_prices[r['ticker']] = float(r['price'])
-        stale = [t for t in tickers if t not in live_prices]
+        stale = [t for t in tickers if t not in live_prices and t not in manual]
         if stale:
             collect('Stocks (yfinance)', fetch_stock_closes, stale)
 
@@ -207,7 +215,7 @@ def main():
         sb.table('family_prices').upsert(
             list(unique.values()), on_conflict='instrument,price_date').execute()
 
-    prices = {**latest_by_instrument(price_rows, as_of), **live_prices}
+    prices = {**manual, **latest_by_instrument(price_rows, as_of), **live_prices}
     for owner in sorted({h['owner'] for h in holdings}):
         totals, missing = value_portfolio([h for h in holdings if h['owner'] == owner], prices)
         if missing:
