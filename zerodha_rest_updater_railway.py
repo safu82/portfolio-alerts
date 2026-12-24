@@ -176,9 +176,22 @@ def get_paper_active_tickers():
     return tickers
 
 
+def get_family_tickers():
+    """Stocks on the family dashboard (father.html). Price feed only — these
+    never enter holdings/transactions, so scanners and alerts ignore them."""
+    tickers = set()
+    try:
+        resp = (supabase.table('family_holdings').select('instrument')
+                  .eq('asset_type', 'STOCK').gt('quantity', 0).execute())
+        tickers = {r['instrument'] for r in (resp.data or [])}
+    except Exception as e:
+        print(f"⚠️  Error getting family tickers: {e}")
+    return tickers
+
+
 def get_all_streaming_tickers():
-    """Union of real portfolio tickers + active paper-trade tickers."""
-    return get_portfolio_tickers() | get_paper_active_tickers()
+    """Union of real portfolio + active paper-trade + family dashboard tickers."""
+    return get_portfolio_tickers() | get_paper_active_tickers() | get_family_tickers()
 
 def get_instrument_mappings(kite, tickers):
     """Map Yahoo tickers to Zerodha instrument tokens"""
