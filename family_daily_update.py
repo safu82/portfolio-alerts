@@ -283,6 +283,13 @@ def main():
         sb.table('family_prices').upsert(
             list(unique.values()), on_conflict='instrument,price_date').execute()
 
+    # A source can briefly drop the latest close (Yahoo does overnight), so saved prices count too
+    stored = (sb.table('family_prices').select('instrument, price_date, price')
+                .gte('price_date', (as_of - timedelta(days=MAX_PRICE_AGE_DAYS)).isoformat())
+                .in_('instrument', sorted({h['instrument'] for h in holdings}))
+                .order('price_date', desc=True).limit(1000).execute().data)
+    price_rows += [(r['instrument'], date.fromisoformat(r['price_date']), float(r['price']), 'stored')
+                   for r in stored]
     prices = {**manual, **latest_by_instrument(price_rows, as_of), **live_prices}
     for owner in sorted({h['owner'] for h in holdings}):
         totals, missing = value_portfolio([h for h in holdings if h['owner'] == owner], prices)
