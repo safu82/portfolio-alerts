@@ -7,6 +7,7 @@ Feeds father.html. Runs after AMFI publishes the day's NAVs.
   2. Gold rate         -> IBJA 999 rate, INR per gram (excludes GST and making charges)
   3. Stock closes      -> live_prices (Railway worker), yfinance if missing/stale
   4. Day's total value -> family_snapshots, one row per owner
+  5. Corporate actions -> family_events (dividends, bonuses, splits), from NSE's MCP server
 
 A family_prices row with source 'manual' is a hand-entered price for something
 no feed covers. It is used whatever its age.
@@ -31,6 +32,7 @@ import requests
 AMFI_URL = 'https://portal.amfiindia.com/spages/NAVAll.txt'
 MFAPI_URL = 'https://api.mfapi.in/mf/{code}'
 IBJA_URL = 'https://ibjarates.com/'
+NSE_MCP_URL = 'https://mcp.nseindia.in/bhavcopy/cm/mcp'
 GOLD_KEY = 'GOLD999'
 MAX_PRICE_AGE_DAYS = 7      # older than this counts as missing
 UA = {'User-Agent': 'Mozilla/5.0'}
@@ -112,6 +114,72 @@ def fetch_stock_closes(tickers):
         except Exception as e:
             print(f"  ⚠️  yfinance failed for a stock: {type(e).__name__}")
     return rows
+
+
+class NseMcp:
+    """Just enough of the MCP protocol to call one tool."""
+
+    def __init__(self):
+        self.headers = {'Accept': 'application/json, text/event-stream', 'Content-Type': 'application/json'}
+        r = self._post({'id': 1, 'method': 'initialize', 'params': {
+            'protocolVersion': '2025-06-18', 'capabilities': {},
+            'clientInfo': {'name': 'mcp-client', 'version': '1.0'}}})
+        if r.headers.get('Mcp-Session-Id'):
+            self.headers['Mcp-Session-Id'] = r.headers['Mcp-Session-Id']
+        self._post({'method': 'notifications/initialized'})
+
+    def _post(self, body):
+        r = requests.post(NSE_MCP_URL, json={'jsonrpc': '2.0', **body}, headers=self.headers, timeout=30)
+        r.raise_for_status()
+        r.encoding = 'utf-8'
+        return r
+
+    def call(self, tool, arguments):
+        text = self._post({'id': 2, 'method': 'tools/call',
+                           'params': {'name': tool, 'arguments': arguments}}).text
+        if not text.lstrip().startswith('{'):       # sent as an event stream
+            text = [l[5:] for l in text.splitlines() if l.startswith('data:')][-1]
+        result = json.loads(text)['result']
+        if result.get('isError'):
+            raise ValueError('NSE tool returned an error')
+        return json.loads(''.join(c.get('text', '') for c in result['content']))
+
+
+def parse_events(ticker, reply):
+    """(rows, complete). An 'error' reply is a failed lookup, not "no events"."""
+    if reply.get('error') or 'actions' not in reply:
+        raise ValueError('NSE lookup failed')
+    rows = {}
+    for a in reply['actions']:
+        d, purpose = date.fromisoformat(a['exDate']).isoformat(), a['purpose'].strip()
+        rows[(d, purpose)] = {'instrument': ticker, 'ex_date': d, 'purpose': purpose,
+                              'action_type': a['actionType'], 'factor': a.get('adjustmentFactor')}
+    return list(rows.values()), not reply.get('warning')
+
+
+def update_events(sb, tickers, as_of, dry_run):
+    """Refresh dividends, bonuses and splits. Returns (events, failed lookups)."""
+    start = (as_of - timedelta(days=60)).isoformat()
+    end = (as_of + timedelta(days=365)).isoformat()
+    run_at = datetime.now(IST).isoformat()
+    nse, found, failed = NseMcp(), 0, 0
+    for t in tickers:
+        try:
+            rows, complete = parse_events(t, nse.call('get_corporate_actions', {
+                'symbol': t[:-3], 'fromDate': start, 'toDate': end}))
+            found += len(rows)
+            if dry_run:
+                continue
+            if rows:
+                sb.table('family_events').upsert(
+                    [{**r, 'updated_at': run_at} for r in rows],
+                    on_conflict='instrument,ex_date,purpose').execute()
+            if complete:        # drop events NSE has since moved or cancelled
+                (sb.table('family_events').delete().eq('instrument', t)
+                   .gte('ex_date', start).lt('updated_at', run_at).execute())
+        except Exception:
+            failed += 1
+    return found, failed
 
 
 def latest_by_instrument(rows, as_of):
@@ -231,6 +299,16 @@ def main():
             sb.table('family_snapshots').upsert(row, on_conflict='owner,snapshot_date').execute()
         # Values stay out of the log: the GitHub repo, and so its Actions logs, are public
         print(f"  ✅ Snapshot {'(dry run) ' if dry_run else ''}saved for {as_of}")
+
+    nse_tickers = [t for t in tickers if t.endswith('.NS')]
+    if nse_tickers:
+        try:
+            found, failed = update_events(sb, nse_tickers, as_of, dry_run)
+            print(f"  ✅ Corporate actions (NSE): {found} events")
+            if failed:
+                errors.append(f"Corporate actions: {failed} of {len(nse_tickers)} lookups failed")
+        except Exception as e:
+            errors.append(f"Corporate actions: {type(e).__name__}")
 
     if errors:
         # Holding names stay out of the public log too
